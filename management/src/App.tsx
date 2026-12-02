@@ -785,7 +785,10 @@ function Dashboard({
           )}
 
           <footer className="page-footer">
-            <span>T.A.G.A.P. Management <span className="footer-dot">·</span> v0.1.0</span>
+            <span>
+              T.A.G.A.P. Management <span className="footer-dot">·</span> v0.1.0
+              <DeveloperCredit className="footer-credit" />
+            </span>
             <span><span className="footer-status-dot" /> {dataError ? "Database unavailable" : "Authenticated Supabase data"}</span>
           </footer>
         </div>
@@ -923,6 +926,7 @@ function SignInScreen({ initialError }: { initialError: string }) {
           {submitting ? "Signing in…" : "Sign in securely"}
         </button>
         <p className="auth-footnote">Management and kiosk applications run independently.</p>
+        <DeveloperCredit className="auth-attribution" />
       </form>
     </main>
   );
@@ -943,6 +947,7 @@ function StatusScreen({ message }: { message: string }) {
         <div className="brand-mark auth-brand-mark">T</div>
         <h1>TAGAP Management</h1>
         <p className="auth-description">{message}</p>
+        <DeveloperCredit className="auth-attribution" />
       </section>
     </main>
   );
@@ -956,9 +961,14 @@ function AccessErrorScreen({ message, onSignOut }: { message: string; onSignOut:
         <h1>Workspace unavailable</h1>
         <p className="auth-description">{message}</p>
         <button className="button button-secondary auth-submit" onClick={onSignOut}>Sign out</button>
+        <DeveloperCredit className="auth-attribution" />
       </section>
     </main>
   );
+}
+
+function DeveloperCredit({ className }: { className: string }) {
+  return <span className={`developer-credit ${className}`}>Developed by Miguel Mamerto O. Dinglasa</span>;
 }
 
 function DeviceControlCenter({
