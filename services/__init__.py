@@ -6,7 +6,6 @@ from __future__ import annotations
 
 import logging
 
-from config import settings
 from services.interfaces import IRfidService, ISmsService
 
 logger = logging.getLogger(__name__)
@@ -19,6 +18,8 @@ def get_rfid_service() -> IRfidService:
     global _rfid_singleton
     if _rfid_singleton is not None:
         return _rfid_singleton
+    from config import settings
+
     if settings.USE_MOCK_RFID:
         from services.adapters.rfid_mock import MockRfidService
         _rfid_singleton = MockRfidService()
@@ -38,6 +39,8 @@ def get_sms_service() -> ISmsService:
     global _sms_singleton
     if _sms_singleton is not None:
         return _sms_singleton
+    from config import settings
+
     if settings.USE_MOCK_SMS:
         from services.adapters.sms_mock import MockSmsService
         _sms_singleton = MockSmsService()

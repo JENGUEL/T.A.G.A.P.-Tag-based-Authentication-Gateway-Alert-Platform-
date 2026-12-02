@@ -1,4 +1,6 @@
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -33,6 +35,26 @@ def test_bootstrap_bundle_encrypts_settings_and_requires_the_passphrase(tmp_path
     }
     with pytest.raises(ValueError, match="passphrase is incorrect"):
         _decrypt_bootstrap(bundle_path, "a-different-provisioning-phrase")
+
+
+def test_services_package_does_not_cache_settings_before_secure_startup():
+    script = (
+        "import os, sys; "
+        "import services; "
+        "assert 'config' not in sys.modules; "
+        "os.environ['TAGAP_SUPABASE_URL'] = 'https://tagap-example.supabase.co'; "
+        "from config import settings; "
+        "assert settings.SUPABASE_URL == 'https://tagap-example.supabase.co'"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
 
 
 def test_bootstrap_rejects_service_role_credentials():
