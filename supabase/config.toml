@@ -1,0 +1,5 @@
+[functions.tagap-sync]
+verify_jwt = false
+
+[functions.tagap-enroll]
+verify_jwt = false

@@ -79,6 +79,21 @@ class Settings:
         default_factory=lambda: _get_str("DATABASE_URL", "sqlite:///data/tagap.db")
     )
 
+    # --- Supabase device sync ---
+    SUPABASE_URL: str = field(default_factory=lambda: _get_str("TAGAP_SUPABASE_URL", "").strip())
+    SUPABASE_ANON_KEY: str = field(
+        default_factory=lambda: _get_str("TAGAP_SUPABASE_ANON_KEY", "").strip()
+    )
+    TAGAP_DEVICE_UID: str = field(
+        default_factory=lambda: _get_str("TAGAP_DEVICE_UID", "").strip()
+    )
+    TAGAP_DEVICE_TOKEN: str = field(
+        default_factory=lambda: _get_str("TAGAP_DEVICE_TOKEN", "").strip()
+    )
+    SYNC_INTERVAL_SECONDS: int = field(
+        default_factory=lambda: _get_int("TAGAP_SYNC_INTERVAL_SECONDS", 30)
+    )
+
     # --- System Rules ---
     DEDUPLICATION_WINDOW_SECONDS: int = field(
         default_factory=lambda: _get_int("DEDUPLICATION_WINDOW_SECONDS", 60)
@@ -124,6 +139,17 @@ class Settings:
             p = Path(raw)
             return p if p.is_absolute() else PROJECT_ROOT / p
         return PROJECT_ROOT / "data" / "tagap.db"
+
+    @property
+    def device_sync_enabled(self) -> bool:
+        return all(
+            (
+                self.SUPABASE_URL,
+                self.SUPABASE_ANON_KEY,
+                self.TAGAP_DEVICE_UID,
+                self.TAGAP_DEVICE_TOKEN,
+            )
+        )
 
 
 # Singleton instance used everywhere in the app

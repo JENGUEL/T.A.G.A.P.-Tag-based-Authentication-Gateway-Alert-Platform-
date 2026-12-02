@@ -1,14 +1,23 @@
 @echo off
 setlocal
 
+title T.A.G.A.P. - Kiosk Startup
 cd /d "%~dp0"
 if errorlevel 1 goto :failure
 
 set "VENV_DIR=%~dp0.venv"
 set "VENV_PYTHON=%VENV_DIR%\Scripts\python.exe"
 
+echo.
+echo ============================================================
+echo   T.A.G.A.P.  ^|  KIOSK STARTUP
+echo   Local-first attendance and emergency response
+echo ============================================================
+echo.
+echo [1/5] Checking the Python runtime...
+
 if not exist "%VENV_PYTHON%" (
-    echo Creating virtual environment...
+    echo       Creating the isolated Python environment...
     where python >nul 2>nul
     if not errorlevel 1 (
         python -m venv "%VENV_DIR%"
@@ -24,21 +33,40 @@ if not exist "%VENV_PYTHON%" goto :failure
 call "%VENV_DIR%\Scripts\activate.bat"
 if errorlevel 1 goto :failure
 
-echo Installing project requirements...
-python -m pip install -r "%~dp0requirements.txt"
+echo.
+echo [2/5] Verifying installed dependencies...
+"%VENV_PYTHON%" -m services.dependency_setup
 if errorlevel 1 goto :failure
 
-echo Starting T.A.G.A.P...
-python "%~dp0main.py"
+echo.
+echo [3/5] Checking for an optional safe source update...
+"%VENV_PYTHON%" -m services.update_manager
+if errorlevel 1 echo       Update check unavailable; continuing with current source.
+
+echo.
+echo [4/5] Verifying dependencies after update check...
+"%VENV_PYTHON%" -m services.dependency_setup
+if errorlevel 1 goto :failure
+
+if not exist "%~dp0.env" (
+    if not exist "%~dp0.env.example" goto :failure
+    copy /Y "%~dp0.env.example" "%~dp0.env" >nul
+    if errorlevel 1 goto :failure
+)
+
+echo.
+echo [5/5] Unlocking protected settings and starting T.A.G.A.P...
+"%VENV_PYTHON%" -m services.launch_tagap
 set "APP_EXIT_CODE=%ERRORLEVEL%"
 exit /b %APP_EXIT_CODE%
 
 :python_missing
-echo Python 3 was not found. Install Python and ensure python or py is on PATH.
+echo [ERROR] Python 3 was not found. Install Python and ensure python or py is on PATH.
 pause
 exit /b 1
 
 :failure
-echo T.A.G.A.P could not be started. Review the error above.
+echo.
+echo [ERROR] T.A.G.A.P. could not be started. Review the error above.
 pause
 exit /b 1

@@ -269,13 +269,12 @@ class CardCategoryRepository:
             if category is None or not category.active:
                 raise LookupError(f"Active category {normalized} does not exist.")
             category.active = False
-            db.query(Card).filter(Card.type == normalized).update(
-                {Card.active: False},
-                synchronize_session=False,
-            )
-            db.query(SmsTemplate).filter(
-                SmsTemplate.card_type == normalized
-            ).delete(synchronize_session=False)
+            for card in db.scalars(select(Card).where(Card.type == normalized)):
+                card.active = False
+            for template in db.scalars(
+                select(SmsTemplate).where(SmsTemplate.card_type == normalized)
+            ):
+                db.delete(template)
 
 
 class OperationalSettingsRepository:

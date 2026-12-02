@@ -120,6 +120,13 @@ def build_standby_screen(
     ] = None,
     sms_connected: bool = True,
     developer_cards: Optional[list[dict[str, str]]] = None,
+    on_admin_pin: Optional[Callable[[], None]] = None,
+    developer_controls_enabled: Optional[bool] = None,
+    sync_status: str = "checking",
+    management_viewing: Optional[bool] = None,
+    on_sync_status_controls: Optional[
+        Callable[[ft.Container, ft.Container, ft.Container], None]
+    ] = None,
 ) -> tuple[ft.View, ft.Text, list[object]]:
     compact = (page.width or 837) < 600
     available_height = page.height or 620
@@ -220,6 +227,74 @@ def build_standby_screen(
     if on_mode_controls:
         on_mode_controls(mode_text, mode_dot, mode_icon)
 
+    sync_status_labels = {
+        "checking": "Checking Supabase",
+        "connected": "Supabase connected",
+        "offline": "Supabase offline",
+        "sync_error": "Supabase reachable · sync error",
+        "awaiting_approval": "Awaiting device approval",
+        "disabled": "Supabase sync disabled",
+    }
+    sync_status_colors = {
+        "checking": "#C3974A",
+        "connected": SUCCESS_GREEN,
+        "offline": PRIMARY_RED,
+        "sync_error": "#C3974A",
+        "awaiting_approval": "#C3974A",
+        "disabled": MUTED,
+    }
+    cloud_label = sync_status_labels.get(
+        sync_status,
+        sync_status_labels["checking"],
+    )
+    cloud_color = sync_status_colors.get(sync_status, sync_status_colors["checking"])
+    viewer_is_known = sync_status == "connected" and management_viewing is not None
+    viewer_label = (
+        "Management is viewing"
+        if management_viewing
+        else "No management viewer"
+        if viewer_is_known
+        else "Viewer status unavailable"
+    )
+    cloud_dot = status_dot(cloud_color, 6)
+    cloud_dot.tooltip = cloud_label
+    viewer_dot = status_dot(
+        "#8063A8" if management_viewing else "#A9A1A3" if viewer_is_known else "#C3974A",
+        6,
+    )
+    viewer_dot.tooltip = viewer_label
+    sync_status_container = ft.Container(
+        padding=ft.Padding.symmetric(horizontal=6, vertical=8),
+        tooltip=f"{cloud_label} · {viewer_label}",
+        content=ft.Row(
+            tight=True,
+            spacing=8,
+            controls=[
+                cloud_dot,
+                viewer_dot,
+            ],
+        ),
+    )
+    if on_sync_status_controls:
+        on_sync_status_controls(
+            cloud_dot,
+            viewer_dot,
+            sync_status_container,
+        )
+
+    if compact:
+        admin_pin_button = ft.IconButton(
+            icon=ft.Icons.LOCK_OUTLINE,
+            tooltip="Enter admin PIN",
+            on_click=lambda _: on_admin_pin() if on_admin_pin else None,
+        )
+    else:
+        admin_pin_button = ft.TextButton(
+            content="Admin PIN",
+            icon=ft.Icons.LOCK_OUTLINE,
+            on_click=lambda _: on_admin_pin() if on_admin_pin else None,
+        )
+
     mode_banner = ft.Container()
     if developer_mode:
         banner_text = "DEVELOPER MODE · RFID and SMS are simulated."
@@ -298,6 +373,7 @@ def build_standby_screen(
                     ]),
                 ]),
                 ft.Row(tight=True, spacing=6 if compact else 12, controls=[
+                    sync_status_container,
                     reader_monitor_button,
                     clock,
                     status_button,
@@ -307,7 +383,12 @@ def build_standby_screen(
     )
 
     developer_panel = ft.Container()
-    if developer_mode:
+    show_developer_controls = (
+        developer_mode
+        if developer_controls_enabled is None
+        else developer_controls_enabled
+    )
+    if show_developer_controls:
         mock_card_uids = {
             card["type"]: card["uid"]
             for card in (developer_cards or [])
@@ -379,6 +460,7 @@ def build_standby_screen(
                             ft.Row(tight=True, spacing=10, controls=[
                                 ft.Text("T.A.G.A.P.  /  2026",
                                         size=10, color=MUTED, weight=ft.FontWeight.BOLD),
+                                admin_pin_button,
                                 terminal_button,
                             ]),
                         ],

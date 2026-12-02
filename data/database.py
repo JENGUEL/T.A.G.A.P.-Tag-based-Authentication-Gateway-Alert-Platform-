@@ -109,6 +109,11 @@ def init_db() -> None:
     # (circular import avoidance).
     import models  # noqa: F401
 
+    if settings.device_sync_enabled:
+        from data.sync_outbox import register_sync_outbox_events
+
+        register_sync_outbox_events()
+
     Base.metadata.create_all(bind=engine)
     _ensure_room_schema(engine)
     from data.repositories import OperationalSettingsRepository

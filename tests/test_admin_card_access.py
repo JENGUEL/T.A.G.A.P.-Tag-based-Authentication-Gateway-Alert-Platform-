@@ -22,6 +22,29 @@ class FakePage:
         return None
 
 
+def _walk(control):
+    yield control
+    for child in getattr(control, "controls", []) or []:
+        yield from _walk(child)
+    for child in getattr(control, "actions", []) or []:
+        yield from _walk(child)
+    content = getattr(control, "content", None)
+    if content is not None:
+        yield from _walk(content)
+
+
+def _enter_admin_pin(dialog, pin):
+    keys = {
+        control.data.rsplit("-", 1)[-1]: control
+        for control in _walk(dialog)
+        if isinstance(getattr(control, "data", None), str)
+        and control.data.startswith("admin-pin-digit-")
+    }
+    for digit in pin:
+        keys[digit].on_click(None)
+    dialog.actions[1].on_click(None)
+
+
 @pytest.fixture
 def audio_calls(monkeypatch):
     calls = {"beep": 0, "error": 0}
@@ -95,6 +118,138 @@ def test_reader_monitor_requires_a_registered_admin_card_scan(monkeypatch, audio
     assert router.reader_monitor_auth_pending is False
     assert router.page.pop_dialog_calls == 1
     assert audio_calls == {"beep": 2, "error": 1}
+
+
+def test_admin_pin_opens_admin_page_with_the_configured_pin(monkeypatch):
+    router = object.__new__(router_module.AppRouter)
+    router.page = FakePage()
+    router.in_admin_mode = False
+    router.admin_authorized = False
+    router.admin_pin_failed_attempts = 0
+    router.admin_pin_locked_until = 0.0
+    opened = []
+    router.show_admin = opened.append
+    monkeypatch.setattr(router_module.settings, "ADMIN_DEFAULT_PIN", "0601")
+
+    router.show_admin_pin_dialog()
+    dialog = router.page.dialog
+    _enter_admin_pin(dialog, "0601")
+
+    assert opened == ["Room Device"]
+    assert router.admin_authorized is True
+    assert router.page.pop_dialog_calls == 1
+
+
+def test_admin_pin_rejects_the_development_default(monkeypatch):
+    router = object.__new__(router_module.AppRouter)
+    router.page = FakePage()
+    router.in_admin_mode = False
+    router.admin_authorized = False
+    router.admin_pin_failed_attempts = 0
+    router.admin_pin_locked_until = 0.0
+    opened = []
+    router.show_admin = opened.append
+    monkeypatch.setattr(router_module.settings, "ADMIN_DEFAULT_PIN", "1234")
+    monkeypatch.setattr(router_module, "dotenv_values", lambda _path: {})
+
+    router.show_admin_pin_dialog()
+    dialog = router.page.dialog
+    _enter_admin_pin(dialog, "1234")
+
+    assert opened == []
+    assert router.admin_authorized is False
+    pin_error = next(
+        control
+        for control in _walk(dialog)
+        if getattr(control, "data", None) == "admin-pin-error"
+    )
+    assert "private 4-digit ADMIN_DEFAULT_PIN" in pin_error.value
+
+
+def test_admin_pin_falls_back_to_the_project_env_when_imported_setting_is_stale(
+    monkeypatch,
+):
+    router = object.__new__(router_module.AppRouter)
+    router.page = FakePage()
+    router.in_admin_mode = False
+    router.admin_authorized = False
+    router.admin_pin_failed_attempts = 0
+    router.admin_pin_locked_until = 0.0
+    opened = []
+    router.show_admin = opened.append
+    monkeypatch.setattr(router_module.settings, "ADMIN_DEFAULT_PIN", "1234")
+    monkeypatch.setattr(
+        router_module,
+        "dotenv_values",
+        lambda _path: {"ADMIN_DEFAULT_PIN": "0601"},
+    )
+
+    router.show_admin_pin_dialog()
+    _enter_admin_pin(router.page.dialog, "0601")
+
+    assert opened == ["Room Device"]
+    assert router.admin_authorized is True
+
+
+def test_admin_pin_locks_after_five_incorrect_attempts(monkeypatch):
+    router = object.__new__(router_module.AppRouter)
+    router.page = FakePage()
+    router.in_admin_mode = False
+    router.admin_authorized = False
+    router.admin_pin_failed_attempts = 0
+    router.admin_pin_locked_until = 0.0
+    opened = []
+    router.show_admin = opened.append
+    monkeypatch.setattr(router_module.settings, "ADMIN_DEFAULT_PIN", "0601")
+
+    router.show_admin_pin_dialog()
+    dialog = router.page.dialog
+    pin_error = next(
+        control
+        for control in _walk(dialog)
+        if getattr(control, "data", None) == "admin-pin-error"
+    )
+    for _ in range(5):
+        _enter_admin_pin(dialog, "0000")
+
+    _enter_admin_pin(dialog, "0601")
+
+    assert opened == []
+    assert router.admin_authorized is False
+    assert "Too many attempts" in pin_error.value
+
+
+def test_mock_admin_card_does_not_bypass_admin_pin_when_no_card_is_registered(
+    monkeypatch,
+):
+    router = object.__new__(router_module.AppRouter)
+    router.page = FakePage()
+    router.current_alert = None
+    router.room_id = 1
+    router.reader_monitor_auth_pending = False
+    router.in_admin_mode = False
+    router.card_registration_session = None
+    router.admin_pin_failed_attempts = 0
+    router.admin_pin_locked_until = 0.0
+    monkeypatch.setattr(router_module.settings, "USE_MOCK_RFID", True)
+    monkeypatch.setattr(
+        router_module.CardRepository,
+        "has_active_admin_card",
+        lambda _room_id: False,
+    )
+    monkeypatch.setattr(
+        router_module.AlertService,
+        "record_operational_event",
+        lambda *_args, **_kwargs: None,
+    )
+    monkeypatch.setattr(
+        router_module.Toast,
+        "show",
+        lambda *_args, **_kwargs: None,
+    )
+    router.show_admin = lambda *_args: pytest.fail("mock card bypassed PIN access")
+
+    router.handle_card_scan("CARD-ADMIN-0001")
 
 
 def test_card_enrollment_requires_confirmation_and_a_matching_second_scan(

@@ -4,12 +4,18 @@ Implements SPA navigation with skeleton loaders.
 """
 import asyncio
 import flet as ft
+import hmac
 import logging
+import os
 import queue
+import sys
+from concurrent.futures import Future, TimeoutError as FutureTimeoutError
 from datetime import datetime
 from pathlib import Path
+from time import monotonic
 from typing import Callable, Optional
 from uuid import uuid4
+from dotenv import dotenv_values
 
 from core.constants import (
     EVENT_ALERT_CANCELLED,
@@ -26,8 +32,9 @@ from services.alert_service import AlertService
 from services.audio_service import AudioService
 from services.rfid_listener import RfidListener
 from services.sms_worker import SmsWorker
+from services.supabase_sync_worker import SupabaseSyncWorker
 from services import get_rfid_service, get_sms_service, reset_services
-from config import settings
+from config import PROJECT_ROOT, settings
 from data.repositories import CardCategoryRepository, CardRepository
 from services.boot_service import get_system_status, run_preflight_checks
 from ui.screens.standby import build_standby_screen
@@ -44,6 +51,15 @@ from ui.theme import *
 logger = logging.getLogger("TAGAP.ui.router")
 
 
+def _is_private_admin_pin(pin: Optional[str]) -> bool:
+    return (
+        pin is not None
+        and len(pin) == 4
+        and pin != "1234"
+        and all("0" <= digit <= "9" for digit in pin)
+    )
+
+
 class AppRouter:
     def __init__(self, page: ft.Page):
         self.page = page
@@ -53,14 +69,26 @@ class AppRouter:
         self.room_id: Optional[int] = 1
         self.in_admin_mode = False
         self.admin_authorized = False
+        self.admin_pin_failed_attempts = 0
+        self.admin_pin_locked_until = 0.0
 
         # Reference to the inner content area of the shell
         self.body_host: Optional[ft.Container] = None
         self.current_admin_section: str = "Room Device"
         self.reader_monitor: Optional[ReaderMonitor] = None
         self.developer_mode = False
+        self.developer_controls_enabled = False
         self.reader_connected = False
         self.sms_connected = False
+        self.supabase_connection_status = "checking"
+        self.management_viewing: Optional[bool] = None
+        self.supabase_status_dot_control: Optional[ft.Container] = None
+        self.management_viewing_dot_control: Optional[ft.Container] = None
+        self.sync_status_container_control: Optional[ft.Container] = None
+        self.remote_notice_dialog: Optional[ft.AlertDialog] = None
+        self.remote_command_queue: queue.Queue[
+            tuple[dict[str, object], Future[dict[str, object]]]
+        ] = queue.Queue()
         self.last_room_scan_at: Optional[datetime] = None
         self.last_room_scan_uid: Optional[str] = None
         self.room_device_controls: dict[str, ft.Control] = {}
@@ -125,6 +153,14 @@ class AppRouter:
             self.sms_connected,
             settings.GSM_PORT,
         )
+        self.sync_worker = SupabaseSyncWorker(
+            status_provider=self._device_sync_status,
+            command_handler=self._dispatch_remote_command,
+            restart_callback=self._restart_application,
+            status_callback=self._on_supabase_status_changed,
+        )
+        self.page.run_task(self._remote_command_dispatch_loop)
+        self.sync_worker.start()
         self.page.run_task(self._clock_tick_loop)
 
         self.show_standby()
@@ -156,6 +192,358 @@ class AppRouter:
                     pass
             await asyncio.sleep(1)
 
+    def _device_sync_status(self) -> dict[str, object]:
+        if self.developer_mode:
+            operating_mode = "developer"
+        elif settings.USE_MOCK_RFID and settings.USE_MOCK_SMS:
+            operating_mode = "simulation"
+        elif settings.USE_MOCK_RFID or settings.USE_MOCK_SMS:
+            operating_mode = "mixed"
+        elif not self.reader_connected:
+            operating_mode = "reader_offline"
+        elif not self.sms_connected:
+            operating_mode = "degraded"
+        else:
+            operating_mode = "real_hardware"
+
+        current_screen = (
+            f"admin:{self.current_admin_section}"
+            if self.in_admin_mode
+            else "standby"
+        )
+
+        return {
+            "rfid_connected": self.reader_connected,
+            "gsm_connected": self.sms_connected,
+            "operating_mode": operating_mode,
+            "developer_controls_enabled": self.developer_controls_enabled,
+            "mock_rfid_enabled": settings.USE_MOCK_RFID,
+            "mock_gsm_enabled": settings.USE_MOCK_SMS,
+            "current_screen": current_screen[:80],
+        }
+
+    def _on_supabase_status_changed(
+        self,
+        status: str,
+        management_viewing: Optional[bool],
+    ) -> None:
+        try:
+            self.page.run_task(
+                self._apply_supabase_status,
+                status,
+                management_viewing,
+            )
+        except RuntimeError:
+            logger.debug("Kiosk page is closing; skipped Supabase status UI update")
+
+    async def _apply_supabase_status(
+        self,
+        status: str,
+        management_viewing: Optional[bool],
+    ) -> None:
+        self.supabase_connection_status = status
+        self.management_viewing = management_viewing
+        self._refresh_supabase_status_controls()
+
+    def _register_sync_status_controls(
+        self,
+        cloud_dot: ft.Container,
+        viewer_dot: ft.Container,
+        status_container: ft.Container,
+    ) -> None:
+        self.supabase_status_dot_control = cloud_dot
+        self.management_viewing_dot_control = viewer_dot
+        self.sync_status_container_control = status_container
+
+    def _refresh_supabase_status_controls(self) -> None:
+        controls = (
+            self.supabase_status_dot_control,
+            self.management_viewing_dot_control,
+            self.sync_status_container_control,
+        )
+        if any(control is None for control in controls):
+            return
+
+        labels = {
+            "checking": "Checking Supabase",
+            "connected": "Supabase connected",
+            "offline": "Supabase offline",
+            "sync_error": "Supabase reachable · sync error",
+            "awaiting_approval": "Awaiting device approval",
+            "disabled": "Supabase sync disabled",
+        }
+        colors = {
+            "checking": "#C3974A",
+            "connected": SUCCESS_GREEN,
+            "offline": PRIMARY_RED,
+            "sync_error": "#C3974A",
+            "awaiting_approval": "#C3974A",
+            "disabled": MUTED,
+        }
+        full_label = labels.get(
+            self.supabase_connection_status,
+            labels["checking"],
+        )
+        status_color = colors.get(
+            self.supabase_connection_status,
+            colors["checking"],
+        )
+        viewer_is_known = (
+            self.supabase_connection_status == "connected"
+            and self.management_viewing is not None
+        )
+        viewer_label = (
+            "Management is viewing"
+            if self.management_viewing
+            else "No management viewer"
+            if viewer_is_known
+            else "Viewer status unavailable"
+        )
+        cloud_dot = self.supabase_status_dot_control
+        viewer_dot = self.management_viewing_dot_control
+        status_container = self.sync_status_container_control
+        assert cloud_dot is not None
+        assert viewer_dot is not None
+        assert status_container is not None
+
+        cloud_dot.bgcolor = status_color
+        cloud_dot.tooltip = full_label
+        viewer_dot.bgcolor = (
+            "#8063A8"
+            if self.management_viewing
+            else "#A9A1A3"
+            if viewer_is_known
+            else "#C3974A"
+        )
+        viewer_dot.tooltip = viewer_label
+        status_container.tooltip = f"{full_label} · {viewer_label}"
+        self.page.update()
+
+    def _dispatch_remote_command(
+        self,
+        command: dict[str, object],
+    ) -> dict[str, object]:
+        result: Future[dict[str, object]] = Future()
+        self.remote_command_queue.put((command, result))
+        try:
+            return result.result(timeout=120)
+        except FutureTimeoutError:
+            result.cancel()
+            logger.error(
+                "Timed out waiting for the kiosk UI to handle remote command %s",
+                command.get("id", "unknown"),
+            )
+            return {"status": "failed", "result_summary": "Kiosk UI did not respond in time."}
+
+    async def _remote_command_dispatch_loop(self):
+        while True:
+            try:
+                command, result = self.remote_command_queue.get_nowait()
+            except queue.Empty:
+                await asyncio.sleep(0.1)
+                continue
+            if result.cancelled():
+                continue
+            try:
+                command_result = await self._execute_remote_command(command)
+            except Exception as exc:
+                logger.exception("Could not execute remote kiosk command")
+                command_result = {"status": "failed", "result_summary": str(exc)}
+            if not result.done():
+                result.set_result(command_result)
+
+    async def _execute_remote_command(
+        self,
+        command: dict[str, object],
+    ) -> dict[str, object]:
+        command_type = command.get("command_type")
+        payload = command.get("payload")
+        if not isinstance(payload, dict):
+            return {"status": "rejected", "result_summary": "Command payload must be an object."}
+
+        if command_type == "show_notice":
+            title = payload.get("title", "Message from management")
+            message = payload.get("message")
+            urgency = payload.get("urgency", "information")
+            duration_seconds = payload.get("duration_seconds")
+            if (
+                not isinstance(title, str)
+                or not title.strip()
+                or len(title) > 80
+                or not isinstance(message, str)
+                or not message.strip()
+                or len(message) > 500
+                or not isinstance(urgency, str)
+                or urgency not in {"information", "important", "urgent"}
+                or type(duration_seconds) is not int
+                or not 5 <= duration_seconds <= 300
+            ):
+                return {"status": "rejected", "result_summary": "Invalid popup message details."}
+            self._show_remote_notice(
+                title.strip(),
+                message.strip(),
+                urgency,
+                duration_seconds,
+            )
+            result_summary = (
+                "Urgent popup displayed and awaits kiosk acknowledgement."
+                if urgency == "urgent"
+                else "Popup message displayed on the kiosk."
+            )
+            return {"status": "applied", "result_summary": result_summary}
+
+        if command_type == "sync_now":
+            return {"status": "applied", "result_summary": "Immediate sync requested."}
+
+        if command_type == "set_mode":
+            mode = payload.get("mode")
+            if not isinstance(mode, str) or mode not in {"simulation", "hardware"}:
+                return {"status": "rejected", "result_summary": "Unsupported operating mode."}
+            switched = await self._run_terminal_hardware_mode(
+                ft.Column(),
+                enable=mode == "simulation",
+                confirm_degraded=False,
+                developer_mode=False,
+                developer_controls_enabled=self.developer_controls_enabled,
+                show_simulation_reminder=False,
+            )
+            if not switched:
+                return {"status": "failed", "result_summary": "Kiosk could not switch operating mode."}
+            state = "simulation" if mode == "simulation" else "real hardware"
+            return {"status": "applied", "result_summary": f"Operating mode set to {state}."}
+
+        if command_type == "set_mock_controls":
+            enabled = payload.get("enabled")
+            if not isinstance(enabled, bool):
+                return {"status": "rejected", "result_summary": "Mock-control state must be boolean."}
+            self.developer_controls_enabled = enabled
+            if (
+                not self.in_admin_mode
+                and self.page.views
+                and self.page.views[-1].route == "/standby"
+            ):
+                self.show_standby()
+            return {
+                "status": "applied",
+                "result_summary": (
+                    "Developer mock controls enabled."
+                    if enabled
+                    else "Developer mock controls disabled."
+                ),
+            }
+
+        if command_type == "restart_app":
+            return {"status": "applied", "result_summary": "Kiosk restart scheduled."}
+
+        return {"status": "rejected", "result_summary": "Unsupported remote command."}
+
+    def _show_remote_notice(
+        self,
+        title: str,
+        message: str,
+        urgency: str,
+        duration_seconds: int,
+    ) -> None:
+        styles = {
+            "information": ("Information", ft.Icons.INFO_OUTLINE, "#27648E", "#EFF7FC"),
+            "important": ("Important", ft.Icons.WARNING_AMBER, "#8A5A00", "#FFF4D6"),
+            "urgent": ("Urgent", ft.Icons.ERROR_OUTLINE, PRIMARY_RED, "#FDEBEC"),
+        }
+        urgency_label, urgency_icon, accent, tint = styles[urgency]
+        previous_dialog = self.remote_notice_dialog
+        if previous_dialog is not None and previous_dialog.open:
+            previous_dialog.open = False
+            self.page.update()
+
+        dialog_width = max(240, min(520, (self.page.width or 800) - 48))
+        dialog_ref: dict[str, ft.AlertDialog] = {}
+
+        def dismiss_notice(_=None) -> None:
+            dialog = dialog_ref["dialog"]
+            if self.remote_notice_dialog is dialog and dialog.open:
+                dialog.open = False
+                self.page.update()
+
+        dialog = ft.AlertDialog(
+            modal=urgency == "urgent",
+            bgcolor=CARD_WHITE,
+            title=ft.Row(
+                tight=True,
+                spacing=10,
+                controls=[
+                    ft.Container(
+                        width=42,
+                        height=42,
+                        alignment=ft.Alignment.CENTER,
+                        border_radius=14,
+                        bgcolor=tint,
+                        content=ft.Icon(urgency_icon, size=23, color=accent),
+                    ),
+                    ft.Column(
+                        tight=True,
+                        spacing=2,
+                        controls=[
+                            ft.Text(
+                                urgency_label.upper(),
+                                size=10,
+                                color=accent,
+                                weight=ft.FontWeight.BOLD,
+                            ),
+                            ft.Text(title, size=19, color=INK, weight=ft.FontWeight.BOLD),
+                        ],
+                    ),
+                ],
+            ),
+            content=ft.Container(
+                width=dialog_width,
+                padding=ft.Padding.only(left=52, top=0, right=8, bottom=8),
+                content=ft.Text(
+                    message,
+                    size=15,
+                    color=INK,
+                    selectable=True,
+                ),
+            ),
+            actions=[
+                ft.Button(
+                    content="Acknowledge" if urgency == "urgent" else "Dismiss",
+                    bgcolor=accent,
+                    color=ft.Colors.WHITE,
+                    on_click=dismiss_notice,
+                )
+            ],
+            actions_alignment=ft.MainAxisAlignment.END,
+            on_dismiss=lambda _event: self._on_remote_notice_dismiss(dialog_ref["dialog"]),
+        )
+        dialog_ref["dialog"] = dialog
+        self.remote_notice_dialog = dialog
+        self.page.show_dialog(dialog)
+        if urgency != "urgent":
+            self.page.run_task(
+                self._auto_dismiss_remote_notice,
+                dialog,
+                duration_seconds,
+            )
+
+    def _on_remote_notice_dismiss(self, dialog: ft.AlertDialog) -> None:
+        if self.remote_notice_dialog is dialog:
+            self.remote_notice_dialog = None
+
+    async def _auto_dismiss_remote_notice(
+        self,
+        dialog: ft.AlertDialog,
+        duration_seconds: int,
+    ) -> None:
+        await asyncio.sleep(duration_seconds)
+        if self.remote_notice_dialog is dialog and dialog.open:
+            dialog.open = False
+            self.page.update()
+
+    @staticmethod
+    def _restart_application() -> None:
+        logger.warning("Restarting TAGAP after an approved management command")
+        os.execv(sys.executable, [sys.executable, *sys.argv])
+
     # ==========================================
     # KIOSK FLOW
     # ==========================================
@@ -181,6 +569,11 @@ class AppRouter:
                 for card in CardRepository.get_for_room(self.room_id or 1)
                 if bool(card["active"])
             ],
+            on_admin_pin=self.show_admin_pin_dialog,
+            developer_controls_enabled=self.developer_controls_enabled,
+            sync_status=self.supabase_connection_status,
+            management_viewing=self.management_viewing,
+            on_sync_status_controls=self._register_sync_status_controls,
         )
         self.page.views.append(view)
         self.page.update()
@@ -810,6 +1203,7 @@ class AppRouter:
         """Switch the kiosk RFID and SMS services between mock and real hardware."""
         settings.USE_MOCK_RFID = enabled
         settings.USE_MOCK_SMS = enabled
+        self.developer_controls_enabled = enabled
         reset_services()
 
         try:
@@ -1519,13 +1913,29 @@ class AppRouter:
         self.page.show_dialog(dialog)
         return await decision
 
-    async def _run_terminal_hardware_mode(self, output: ft.Column, enable: bool):
-        desired = "Developer Mode" if enable else "Real Hardware Mode"
+    async def _run_terminal_hardware_mode(
+        self,
+        output: ft.Column,
+        enable: bool,
+        *,
+        confirm_degraded: bool = True,
+        developer_mode: Optional[bool] = None,
+        developer_controls_enabled: Optional[bool] = None,
+        show_simulation_reminder: bool = True,
+    ) -> bool:
+        desired = (
+            "Simulation Mode"
+            if enable and developer_mode is False
+            else "Developer Mode"
+            if enable
+            else "Real Hardware Mode"
+        )
         self._terminal_output(output, f"Activating {desired}...", "#3976D8")
         self._terminal_output(output, "Waiting for RFID and GSM services to switch...")
         previous_rfid_mock = settings.USE_MOCK_RFID
         previous_sms_mock = settings.USE_MOCK_SMS
         previous_developer_mode = self.developer_mode
+        previous_developer_controls_enabled = self.developer_controls_enabled
         self.rfid_listener.stop()
         await asyncio.sleep(0.6)
         await asyncio.to_thread(self.sms_worker.stop)
@@ -1553,7 +1963,7 @@ class AppRouter:
             if failures:
                 for failure in failures:
                     self._terminal_output(output, f"[WARN] {failure}", "#C48A18")
-                if not await self._confirm_degraded_hardware_mode(failures):
+                if confirm_degraded and not await self._confirm_degraded_hardware_mode(failures):
                     self._terminal_output(
                         output,
                         "[CANCELLED] Staying in the previous operating mode.",
@@ -1590,9 +2000,10 @@ class AppRouter:
                     )
                     self.sms_worker.start()
                     self.developer_mode = previous_developer_mode
+                    self.developer_controls_enabled = previous_developer_controls_enabled
                     if self.console_refresh:
                         self.console_refresh(update_page=True)
-                    return
+                    return False
 
                 self._terminal_output(
                     output,
@@ -1611,7 +2022,12 @@ class AppRouter:
                 on_connection_changed=self._on_sms_connection_changed,
             )
             self.sms_worker.start()
-            self.developer_mode = enable
+            self.developer_mode = enable if developer_mode is None else developer_mode
+            self.developer_controls_enabled = (
+                enable
+                if developer_controls_enabled is None
+                else developer_controls_enabled
+            )
 
             self._terminal_output(
                 output,
@@ -1629,16 +2045,19 @@ class AppRouter:
                 logger.info("Command console closed after hardware mode activation")
                 await asyncio.sleep(0.1)
             self.show_standby()
-            if enable:
+            if enable and show_simulation_reminder:
                 self._show_simulation_reminder()
             if failures:
                 Toast.show(self.page, "Real hardware mode active with unavailable device(s).", "warning")
             else:
                 Toast.show(self.page, f"{desired} activated", "success")
+            return True
         except Exception as exc:
             self._terminal_output(output, f"[ERROR] Could not activate {desired}: {exc}", "#C2414B")
             settings.USE_MOCK_RFID = previous_rfid_mock
             settings.USE_MOCK_SMS = previous_sms_mock
+            self.developer_mode = previous_developer_mode
+            self.developer_controls_enabled = previous_developer_controls_enabled
             try:
                 await asyncio.to_thread(reset_services)
                 restored_rfid = get_rfid_service()
@@ -1647,10 +2066,11 @@ class AppRouter:
                     asyncio.to_thread(restored_rfid.open),
                     asyncio.to_thread(restored_sms.open),
                 )
+                self.reader_connected = restored_rfid.is_connected()
+                self.sms_connected = restored_sms.is_connected()
                 self.rfid_listener.rfid = restored_rfid
                 self.rfid_listener.is_running = True
                 self.rfid_listener.start()
-                self.sms_connected = restored_sms.is_connected()
                 self.sms_worker = SmsWorker(
                     sms_service=restored_sms,
                     wait_for_device_reconnect=not self.sms_connected,
@@ -1665,6 +2085,7 @@ class AppRouter:
                 )
             if self.console_refresh:
                 self.console_refresh(update_page=True)
+            return False
 
     def show_system_status(self):
         status = get_system_status()
@@ -1729,6 +2150,183 @@ class AppRouter:
             ],
         )
         self.page.show_dialog(dialog)
+
+    def show_admin_pin_dialog(self) -> None:
+        if self.in_admin_mode:
+            return
+
+        pin_value = ""
+        pin_length = 4
+        pin_error = ft.Text("", size=11, color=PRIMARY_RED, data="admin-pin-error")
+        pin_slots = [
+            ft.Container(
+                width=48,
+                height=50,
+                alignment=ft.Alignment.CENTER,
+                bgcolor="#F7F3F4",
+                border=ft.Border.all(1, BORDER_COLOR),
+                border_radius=12,
+                content=ft.Container(
+                    width=11,
+                    height=11,
+                    bgcolor="#D8D2D4",
+                    border_radius=6,
+                ),
+            )
+            for _ in range(pin_length)
+        ]
+
+        def render_pin() -> None:
+            for index, slot in enumerate(pin_slots):
+                slot.content.bgcolor = PRIMARY_RED if index < len(pin_value) else "#D8D2D4"
+            verify_button.disabled = len(pin_value) != pin_length
+            self.page.update()
+
+        def append_digit(digit: str) -> None:
+            nonlocal pin_value
+            if len(pin_value) >= pin_length:
+                return
+            pin_value += digit
+            pin_error.value = ""
+            render_pin()
+
+        def remove_digit(_event=None) -> None:
+            nonlocal pin_value
+            pin_value = pin_value[:-1]
+            pin_error.value = ""
+            render_pin()
+
+        def make_digit_key(digit: str) -> ft.Container:
+            return ft.Container(
+                width=78,
+                height=54,
+                alignment=ft.Alignment.CENTER,
+                bgcolor=CARD_WHITE,
+                border=ft.Border.all(1, BORDER_COLOR),
+                border_radius=14,
+                ink=True,
+                data=f"admin-pin-digit-{digit}",
+                on_click=lambda _event, value=digit: append_digit(value),
+                content=ft.Text(digit, size=21, weight=ft.FontWeight.W_600, color=INK),
+            )
+
+        def make_key_row(keys: tuple[str, str, str]) -> ft.Row:
+            return ft.Row(
+                alignment=ft.MainAxisAlignment.CENTER,
+                spacing=8,
+                controls=[make_digit_key(digit) for digit in keys],
+            )
+
+        def verify_pin(_event=None) -> None:
+            nonlocal pin_value
+            expected_pin = settings.ADMIN_DEFAULT_PIN
+            if not _is_private_admin_pin(expected_pin):
+                file_pin = dotenv_values(PROJECT_ROOT / ".env").get("ADMIN_DEFAULT_PIN")
+                if file_pin is not None and _is_private_admin_pin(file_pin):
+                    expected_pin = file_pin
+
+            if not _is_private_admin_pin(expected_pin):
+                pin_error.value = (
+                    "Set a private 4-digit ADMIN_DEFAULT_PIN in the project-root .env."
+                )
+                self.page.update()
+                return
+
+            remaining = self.admin_pin_locked_until - monotonic()
+            if remaining > 0:
+                pin_error.value = f"Too many attempts. Try again in {int(remaining) + 1} seconds."
+                self.page.update()
+                return
+
+            if not hmac.compare_digest(pin_value, expected_pin):
+                self.admin_pin_failed_attempts += 1
+                pin_value = ""
+                if self.admin_pin_failed_attempts >= 5:
+                    self.admin_pin_failed_attempts = 0
+                    self.admin_pin_locked_until = monotonic() + 30
+                    pin_error.value = "Too many incorrect attempts. Try again in 30 seconds."
+                else:
+                    attempts_left = 5 - self.admin_pin_failed_attempts
+                    pin_error.value = (
+                        f"Incorrect PIN. Try again. {attempts_left} attempts remaining."
+                    )
+                render_pin()
+                return
+
+            self.admin_pin_failed_attempts = 0
+            self.admin_pin_locked_until = 0.0
+            self.admin_authorized = True
+            self.page.pop_dialog()
+            logger.info("Admin access granted using the configured PIN.")
+            self.show_admin("Room Device")
+
+        def make_backspace_key() -> ft.Container:
+            return ft.Container(
+                width=78,
+                height=54,
+                alignment=ft.Alignment.CENTER,
+                bgcolor="#F7F3F4",
+                border=ft.Border.all(1, BORDER_COLOR),
+                border_radius=14,
+                ink=True,
+                data="admin-pin-backspace",
+                on_click=remove_digit,
+                content=ft.Icon(ft.Icons.BACKSPACE_OUTLINED, size=20, color=INK),
+            )
+
+        verify_button = ft.Button(
+            content="Enter Admin",
+            disabled=True,
+            on_click=verify_pin,
+        )
+        self.page.show_dialog(
+            ft.AlertDialog(
+                modal=True,
+                title=ft.Text("Admin access", weight=ft.FontWeight.BOLD),
+                content=ft.Container(
+                    width=300,
+                    content=ft.Column(
+                        tight=True,
+                        horizontal_alignment=ft.CrossAxisAlignment.CENTER,
+                        spacing=12,
+                        controls=[
+                            ft.Text("Enter your 4-digit admin PIN", size=12, color=MUTED),
+                            ft.Row(
+                                alignment=ft.MainAxisAlignment.CENTER,
+                                spacing=10,
+                                controls=pin_slots,
+                            ),
+                            ft.Column(
+                                tight=True,
+                                spacing=8,
+                                controls=[
+                                    make_key_row(("1", "2", "3")),
+                                    make_key_row(("4", "5", "6")),
+                                    make_key_row(("7", "8", "9")),
+                                    ft.Row(
+                                        alignment=ft.MainAxisAlignment.CENTER,
+                                        spacing=8,
+                                        controls=[
+                                            ft.Container(width=78, height=54),
+                                            make_digit_key("0"),
+                                            make_backspace_key(),
+                                        ],
+                                    ),
+                                ],
+                            ),
+                            pin_error,
+                        ],
+                    ),
+                ),
+                actions=[
+                    ft.TextButton(
+                        content="Cancel",
+                        on_click=lambda _: self.page.pop_dialog(),
+                    ),
+                    verify_button,
+                ],
+            )
+        )
 
     def handle_card_scan(self, uid: str):
         AudioService.beep()
@@ -1819,8 +2417,11 @@ class AppRouter:
             and settings.USE_MOCK_RFID
             and not CardRepository.has_active_admin_card(self.room_id or 1)
         ):
-            Toast.show(self.page, "Open Settings to register your first admin card.", "warning")
-            self.show_admin("Settings")
+            Toast.show(
+                self.page,
+                "No admin card is registered. Use Admin PIN to enter Settings and register one.",
+                "warning",
+            )
             return
 
         result = AlertService.scan_card(

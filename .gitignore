@@ -19,6 +19,15 @@ env/
 .venv/
 ENV/
 
+# --- Management dashboard ---
+management/node_modules/
+management/dist/
+management/.env.local
+management/.env.*.local
+# tagap-bootstrap.enc is encrypted and intentionally trackable; never commit its passphrase.
+data/tagap-secrets.dpapi
+management/.dependencies-installed
+
 # --- Environment & Secrets (NEVER COMMIT) ---
 .env
 .env.local

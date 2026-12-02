@@ -13,6 +13,7 @@ from models.room import Room
 from models.school import School
 from models.sms_queue import SmsQueue
 from models.sms_template import SmsTemplate
+from models.sync_outbox import SyncOutbox, SyncState
 from models.student import Student
 from models.student_parent import student_parents
 
@@ -30,6 +31,8 @@ __all__ = [
     "School",
     "SmsQueue",
     "SmsTemplate",
+    "SyncOutbox",
+    "SyncState",
     "Student",
     "TimestampMixin",
     "student_parents",
