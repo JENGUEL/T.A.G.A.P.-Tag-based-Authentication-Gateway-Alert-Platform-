@@ -16,6 +16,7 @@ from time import monotonic
 from typing import Callable, Optional
 from uuid import uuid4
 from dotenv import dotenv_values
+from sqlalchemy.exc import SQLAlchemyError
 
 from core.constants import (
     EVENT_ALERT_CANCELLED,
@@ -35,7 +36,7 @@ from services.sms_worker import SmsWorker
 from services.supabase_sync_worker import SupabaseSyncWorker
 from services import get_rfid_service, get_sms_service, reset_services
 from config import PROJECT_ROOT, settings
-from data.repositories import CardCategoryRepository, CardRepository
+from data.repositories import AdminPinRepository, CardCategoryRepository, CardRepository
 from services.boot_service import get_system_status, run_preflight_checks
 from ui.screens.standby import build_standby_screen
 from ui.screens.confirmation import build_confirmation_screen
@@ -58,6 +59,14 @@ def _is_private_admin_pin(pin: Optional[str]) -> bool:
         and pin != "1234"
         and all("0" <= digit <= "9" for digit in pin)
     )
+
+
+def _legacy_admin_pin() -> Optional[str]:
+    configured_pin = settings.ADMIN_DEFAULT_PIN
+    if _is_private_admin_pin(configured_pin):
+        return configured_pin
+    file_pin = dotenv_values(PROJECT_ROOT / ".env").get("ADMIN_DEFAULT_PIN")
+    return file_pin if _is_private_admin_pin(file_pin) else None
 
 
 class AppRouter:
@@ -2155,9 +2164,26 @@ class AppRouter:
         if self.in_admin_mode:
             return
 
+        try:
+            has_stored_pin = AdminPinRepository.has_pin()
+        except SQLAlchemyError:
+            logger.exception("Could not check whether an admin PIN is configured")
+            Toast.show(self.page, "Could not load the saved admin PIN. Check the application log.", "error")
+            return
+
+        legacy_pin = None if has_stored_pin else _legacy_admin_pin()
+        setup_mode = not has_stored_pin and legacy_pin is None
         pin_value = ""
         pin_length = 4
+        setup_first_pin: Optional[str] = None
         pin_error = ft.Text("", size=11, color=PRIMARY_RED, data="admin-pin-error")
+        pin_prompt = ft.Text(
+            "Choose a private 4-digit admin PIN"
+            if setup_mode
+            else "Enter your 4-digit admin PIN",
+            size=12,
+            color=MUTED,
+        )
         pin_slots = [
             ft.Container(
                 width=48,
@@ -2179,6 +2205,10 @@ class AppRouter:
         def render_pin() -> None:
             for index, slot in enumerate(pin_slots):
                 slot.content.bgcolor = PRIMARY_RED if index < len(pin_value) else "#D8D2D4"
+            if setup_mode:
+                verify_button.content = "Save PIN" if setup_first_pin is not None else "Continue"
+            else:
+                verify_button.content = "Enter Admin"
             verify_button.disabled = len(pin_value) != pin_length
             self.page.update()
 
@@ -2218,46 +2248,90 @@ class AppRouter:
             )
 
         def verify_pin(_event=None) -> None:
-            nonlocal pin_value
-            expected_pin = settings.ADMIN_DEFAULT_PIN
-            if not _is_private_admin_pin(expected_pin):
-                file_pin = dotenv_values(PROJECT_ROOT / ".env").get("ADMIN_DEFAULT_PIN")
-                if file_pin is not None and _is_private_admin_pin(file_pin):
-                    expected_pin = file_pin
+            nonlocal pin_value, setup_first_pin
+            if setup_mode:
+                if setup_first_pin is None:
+                    try:
+                        AdminPinRepository.validate_pin(pin_value)
+                    except ValueError as exc:
+                        pin_error.value = str(exc)
+                        self.page.update()
+                        return
+                    setup_first_pin = pin_value
+                    pin_value = ""
+                    pin_prompt.value = "Re-enter the PIN to confirm"
+                    pin_error.value = ""
+                    render_pin()
+                    return
 
-            if not _is_private_admin_pin(expected_pin):
-                pin_error.value = (
-                    "Set a private 4-digit ADMIN_DEFAULT_PIN in the project-root .env."
-                )
-                self.page.update()
-                return
+                if not hmac.compare_digest(pin_value, setup_first_pin):
+                    setup_first_pin = None
+                    pin_value = ""
+                    pin_prompt.value = "Choose a private 4-digit admin PIN"
+                    pin_error.value = "PINs did not match. Enter a new PIN to try again."
+                    render_pin()
+                    return
 
-            remaining = self.admin_pin_locked_until - monotonic()
-            if remaining > 0:
-                pin_error.value = f"Too many attempts. Try again in {int(remaining) + 1} seconds."
-                self.page.update()
-                return
+                try:
+                    AdminPinRepository.save_pin(setup_first_pin)
+                except SQLAlchemyError:
+                    logger.exception("Could not save the new admin PIN")
+                    pin_error.value = "Could not save the PIN. Check the application log and try again."
+                    pin_value = ""
+                    render_pin()
+                    return
+            else:
+                remaining = self.admin_pin_locked_until - monotonic()
+                if remaining > 0:
+                    pin_error.value = f"Too many attempts. Try again in {int(remaining) + 1} seconds."
+                    self.page.update()
+                    return
 
-            if not hmac.compare_digest(pin_value, expected_pin):
-                self.admin_pin_failed_attempts += 1
-                pin_value = ""
-                if self.admin_pin_failed_attempts >= 5:
-                    self.admin_pin_failed_attempts = 0
-                    self.admin_pin_locked_until = monotonic() + 30
-                    pin_error.value = "Too many incorrect attempts. Try again in 30 seconds."
-                else:
-                    attempts_left = 5 - self.admin_pin_failed_attempts
-                    pin_error.value = (
-                        f"Incorrect PIN. Try again. {attempts_left} attempts remaining."
+                try:
+                    pin_matches = (
+                        AdminPinRepository.verify_pin(pin_value)
+                        if has_stored_pin
+                        else legacy_pin is not None
+                        and hmac.compare_digest(pin_value, legacy_pin)
                     )
-                render_pin()
-                return
+                except (SQLAlchemyError, RuntimeError):
+                    logger.exception("Could not verify the saved admin PIN")
+                    pin_error.value = "Could not verify the saved PIN. Check the application log."
+                    self.page.update()
+                    return
+
+                if not pin_matches:
+                    self.admin_pin_failed_attempts += 1
+                    pin_value = ""
+                    if self.admin_pin_failed_attempts >= 5:
+                        self.admin_pin_failed_attempts = 0
+                        self.admin_pin_locked_until = monotonic() + 30
+                        pin_error.value = "Too many incorrect attempts. Try again in 30 seconds."
+                    else:
+                        attempts_left = 5 - self.admin_pin_failed_attempts
+                        pin_error.value = (
+                            f"Incorrect PIN. Try again. {attempts_left} attempts remaining."
+                        )
+                    render_pin()
+                    return
+
+                if not has_stored_pin:
+                    try:
+                        AdminPinRepository.save_pin(pin_value)
+                    except SQLAlchemyError:
+                        logger.exception("Could not migrate the legacy admin PIN to local storage")
+                        pin_error.value = "Could not save the PIN locally. Check the application log."
+                        self.page.update()
+                        return
 
             self.admin_pin_failed_attempts = 0
             self.admin_pin_locked_until = 0.0
             self.admin_authorized = True
             self.page.pop_dialog()
-            logger.info("Admin access granted using the configured PIN.")
+            logger.info(
+                "Admin access granted using the %s PIN.",
+                "newly configured" if setup_mode else "saved",
+            )
             self.show_admin("Room Device")
 
         def make_backspace_key() -> ft.Container:
@@ -2275,14 +2349,17 @@ class AppRouter:
             )
 
         verify_button = ft.Button(
-            content="Enter Admin",
+            content="Continue" if setup_mode else "Enter Admin",
             disabled=True,
             on_click=verify_pin,
         )
         self.page.show_dialog(
             ft.AlertDialog(
                 modal=True,
-                title=ft.Text("Admin access", weight=ft.FontWeight.BOLD),
+                title=ft.Text(
+                    "Set up admin PIN" if setup_mode else "Admin access",
+                    weight=ft.FontWeight.BOLD,
+                ),
                 content=ft.Container(
                     width=300,
                     content=ft.Column(
@@ -2290,7 +2367,7 @@ class AppRouter:
                         horizontal_alignment=ft.CrossAxisAlignment.CENTER,
                         spacing=12,
                         controls=[
-                            ft.Text("Enter your 4-digit admin PIN", size=12, color=MUTED),
+                            pin_prompt,
                             ft.Row(
                                 alignment=ft.MainAxisAlignment.CENTER,
                                 spacing=10,

@@ -95,7 +95,7 @@ def test_updates_add_outbox_entries_and_secret_settings_are_excluded(sync_databa
             [
                 school,
                 AppSetting(key="confirmation_timeout", value="3"),
-                AppSetting(key="admin_pin", value="do-not-sync"),
+                AppSetting(key="admin_pin_hash", value="do-not-sync"),
             ]
         )
         db.commit()

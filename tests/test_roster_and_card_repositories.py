@@ -220,3 +220,24 @@ def test_operational_settings_are_validated_and_persisted(monkeypatch):
     with pytest.raises(ValueError, match="between 1 and 10"):
         repositories.OperationalSettingsRepository.save({"sms_retry_attempts": 11})
     database_engine.dispose()
+
+
+def test_admin_pin_is_salted_hashed_and_persisted_locally(monkeypatch):
+    database_engine, _ = _repository_db(monkeypatch)
+
+    repositories.AdminPinRepository.save_pin("0601")
+
+    assert repositories.AdminPinRepository.has_pin()
+    assert repositories.AdminPinRepository.verify_pin("0601") is True
+    assert repositories.AdminPinRepository.verify_pin("0602") is False
+    with Session(database_engine) as session:
+        stored_pin = session.get(models.AppSetting, "admin_pin_hash")
+        assert stored_pin is not None
+        assert stored_pin.value.startswith("pbkdf2_sha256$600000$")
+        assert len(stored_pin.value) <= 128
+        assert stored_pin.value != "0601"
+
+    with pytest.raises(ValueError, match="private 4-digit PIN"):
+        repositories.AdminPinRepository.save_pin("1234")
+
+    database_engine.dispose()

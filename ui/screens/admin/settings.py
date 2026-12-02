@@ -3,16 +3,16 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import logging
 from typing import Awaitable, Callable
 
 import flet as ft
+from sqlalchemy.exc import SQLAlchemyError
 
-from config import settings
 from core.constants import CardType
 from data import queries
 from data.repositories import (
+    AdminPinRepository,
     CardCategoryRepository,
     CardRepository,
     OperationalSettingsRepository,
@@ -375,10 +375,17 @@ def build_settings(
         pin_error = ft.Text("", size=11, color=PRIMARY_RED)
 
         async def verify_and_save(_event=None) -> None:
-            if not hmac.compare_digest(
-                pin_field.value or "",
-                settings.ADMIN_DEFAULT_PIN,
-            ):
+            try:
+                pin_matches = await asyncio.to_thread(
+                    AdminPinRepository.verify_pin,
+                    pin_field.value or "",
+                )
+            except (SQLAlchemyError, RuntimeError):
+                logger.exception("Could not verify the admin PIN for an SMS template edit")
+                pin_error.value = "Could not verify the saved PIN. Check the application log."
+                page.update()
+                return
+            if not pin_matches:
                 pin_error.value = "Incorrect PIN. Try again."
                 page.update()
                 return
@@ -499,6 +506,98 @@ def build_settings(
             return
         Toast.show(page, "Operational settings saved.", "success")
 
+    current_admin_pin_field = ft.TextField(
+        label="Current admin PIN",
+        password=True,
+        can_reveal_password=True,
+        keyboard_type=ft.KeyboardType.NUMBER,
+        max_length=4,
+        width=210,
+    )
+    new_admin_pin_field = ft.TextField(
+        label="New 4-digit PIN",
+        password=True,
+        can_reveal_password=True,
+        keyboard_type=ft.KeyboardType.NUMBER,
+        max_length=4,
+        width=210,
+    )
+    confirm_admin_pin_field = ft.TextField(
+        label="Confirm new PIN",
+        password=True,
+        can_reveal_password=True,
+        keyboard_type=ft.KeyboardType.NUMBER,
+        max_length=4,
+        width=210,
+    )
+
+    async def save_admin_pin(_event=None) -> None:
+        current_pin = current_admin_pin_field.value or ""
+        new_pin = new_admin_pin_field.value or ""
+        confirmation = confirm_admin_pin_field.value or ""
+        try:
+            AdminPinRepository.validate_pin(new_pin)
+        except ValueError as exc:
+            Toast.show(page, str(exc), "warning")
+            return
+        if new_pin != confirmation:
+            Toast.show(page, "The new PIN entries do not match.", "warning")
+            return
+        try:
+            pin_matches = await asyncio.to_thread(
+                AdminPinRepository.verify_pin,
+                current_pin,
+            )
+        except (SQLAlchemyError, RuntimeError):
+            logger.exception("Could not verify the current admin PIN")
+            Toast.show(page, "Could not verify the saved PIN. Check the application log.", "error")
+            return
+        if not pin_matches:
+            Toast.show(page, "The current admin PIN is incorrect.", "warning")
+            return
+        try:
+            await asyncio.to_thread(AdminPinRepository.save_pin, new_pin)
+        except SQLAlchemyError:
+            logger.exception("Could not save the new admin PIN")
+            Toast.show(page, "Could not save the new PIN. Check the application log.", "error")
+            return
+
+        current_admin_pin_field.value = ""
+        new_admin_pin_field.value = ""
+        confirm_admin_pin_field.value = ""
+        page.update()
+        Toast.show(page, "Admin PIN updated on this kiosk.", "success")
+
+    admin_pin_section = _section(
+        "Admin PIN",
+        ft.Column(
+            tight=True,
+            spacing=10,
+            controls=[
+                ft.Text(
+                    "Set up your PIN from the kiosk access prompt if one is not configured. "
+                    "Changes here are stored locally and are not synced.",
+                    size=10,
+                    color=MUTED,
+                ),
+                ft.Row(
+                    wrap=True,
+                    spacing=10,
+                    controls=[
+                        current_admin_pin_field,
+                        new_admin_pin_field,
+                        confirm_admin_pin_field,
+                    ],
+                ),
+                ft.Button(
+                    content="Save New Admin PIN",
+                    icon=ft.Icons.LOCK_OUTLINE,
+                    on_click=save_admin_pin,
+                ),
+            ],
+        ),
+    )
+
     content = ft.Column(
         spacing=14,
         controls=[
@@ -567,6 +666,7 @@ def build_settings(
                     ],
                 ),
             ),
+            admin_pin_section,
             _section(
                 "SMS Queue Status",
                 ft.Column(

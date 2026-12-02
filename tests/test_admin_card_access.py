@@ -6,6 +6,13 @@ import pytest
 from ui import router as router_module
 
 
+@pytest.fixture(autouse=True)
+def isolate_admin_pin_storage(monkeypatch):
+    monkeypatch.setattr(router_module.AdminPinRepository, "has_pin", lambda *_args: False)
+    monkeypatch.setattr(router_module.AdminPinRepository, "verify_pin", lambda *_args: False)
+    monkeypatch.setattr(router_module.AdminPinRepository, "save_pin", lambda *_args: None)
+
+
 class FakePage:
     def __init__(self):
         self.views = []
@@ -140,7 +147,7 @@ def test_admin_pin_opens_admin_page_with_the_configured_pin(monkeypatch):
     assert router.page.pop_dialog_calls == 1
 
 
-def test_admin_pin_rejects_the_development_default(monkeypatch):
+def test_admin_pin_setup_rejects_the_development_default(monkeypatch):
     router = object.__new__(router_module.AppRouter)
     router.page = FakePage()
     router.in_admin_mode = False
@@ -163,7 +170,108 @@ def test_admin_pin_rejects_the_development_default(monkeypatch):
         for control in _walk(dialog)
         if getattr(control, "data", None) == "admin-pin-error"
     )
-    assert "private 4-digit ADMIN_DEFAULT_PIN" in pin_error.value
+    assert "private 4-digit PIN" in pin_error.value
+
+
+def test_admin_pin_can_be_set_from_the_access_prompt(monkeypatch):
+    router = object.__new__(router_module.AppRouter)
+    router.page = FakePage()
+    router.in_admin_mode = False
+    router.admin_authorized = False
+    router.admin_pin_failed_attempts = 0
+    router.admin_pin_locked_until = 0.0
+    opened = []
+    saved = []
+    router.show_admin = opened.append
+    monkeypatch.setattr(router_module.settings, "ADMIN_DEFAULT_PIN", "1234")
+    monkeypatch.setattr(router_module, "dotenv_values", lambda _path: {})
+    monkeypatch.setattr(
+        router_module.AdminPinRepository,
+        "save_pin",
+        lambda pin: saved.append(pin),
+    )
+
+    router.show_admin_pin_dialog()
+    dialog = router.page.dialog
+    _enter_admin_pin(dialog, "0601")
+    pin_prompt = next(
+        control
+        for control in _walk(dialog)
+        if isinstance(control, ft.Text) and control.value == "Re-enter the PIN to confirm"
+    )
+    assert pin_prompt.value == "Re-enter the PIN to confirm"
+    _enter_admin_pin(dialog, "0601")
+
+    assert saved == ["0601"]
+    assert opened == ["Room Device"]
+    assert router.admin_authorized is True
+
+
+def test_admin_pin_setup_requires_matching_confirmation(monkeypatch):
+    router = object.__new__(router_module.AppRouter)
+    router.page = FakePage()
+    router.in_admin_mode = False
+    router.admin_authorized = False
+    router.admin_pin_failed_attempts = 0
+    router.admin_pin_locked_until = 0.0
+    opened = []
+    saved = []
+    router.show_admin = opened.append
+    monkeypatch.setattr(router_module.settings, "ADMIN_DEFAULT_PIN", "1234")
+    monkeypatch.setattr(router_module, "dotenv_values", lambda _path: {})
+    monkeypatch.setattr(
+        router_module.AdminPinRepository,
+        "save_pin",
+        lambda pin: saved.append(pin),
+    )
+
+    router.show_admin_pin_dialog()
+    _enter_admin_pin(router.page.dialog, "0601")
+    _enter_admin_pin(router.page.dialog, "0602")
+
+    pin_error = next(
+        control
+        for control in _walk(router.page.dialog)
+        if getattr(control, "data", None) == "admin-pin-error"
+    )
+    assert "did not match" in pin_error.value
+    assert saved == []
+    assert opened == []
+    assert router.admin_authorized is False
+
+
+def test_admin_pin_dialog_verifies_a_saved_local_pin(monkeypatch):
+    router = object.__new__(router_module.AppRouter)
+    router.page = FakePage()
+    router.in_admin_mode = False
+    router.admin_authorized = False
+    router.admin_pin_failed_attempts = 0
+    router.admin_pin_locked_until = 0.0
+    opened = []
+    saved = []
+    router.show_admin = opened.append
+    monkeypatch.setattr(
+        router_module.AdminPinRepository,
+        "has_pin",
+        lambda *_args: True,
+    )
+    monkeypatch.setattr(
+        router_module.AdminPinRepository,
+        "verify_pin",
+        lambda pin: pin == "0601",
+    )
+    monkeypatch.setattr(
+        router_module.AdminPinRepository,
+        "save_pin",
+        lambda pin: saved.append(pin),
+    )
+
+    router.show_admin_pin_dialog()
+    _enter_admin_pin(router.page.dialog, "0601")
+
+    assert opened == ["Room Device"]
+    assert router.admin_authorized is True
+    assert saved == []
 
 
 def test_admin_pin_falls_back_to_the_project_env_when_imported_setting_is_stale(

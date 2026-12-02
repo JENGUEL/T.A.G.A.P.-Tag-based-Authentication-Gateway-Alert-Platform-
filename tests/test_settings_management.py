@@ -82,6 +82,7 @@ def test_settings_exposes_roster_cards_and_editable_sms_templates(monkeypatch):
         lambda values: saved_settings.append(values),
     )
     saved_templates = []
+    verified_pins = []
     monkeypatch.setattr(
         settings_screen.AlertService,
         "update_sms_template",
@@ -89,6 +90,18 @@ def test_settings_exposes_roster_cards_and_editable_sms_templates(monkeypatch):
             (card_type, recipient_type, text)
         )
         or True,
+    )
+    monkeypatch.setattr(
+        settings_screen.AdminPinRepository,
+        "verify_pin",
+        lambda pin: verified_pins.append(pin)
+        or pin in {"0601", settings.ADMIN_DEFAULT_PIN},
+    )
+    saved_pins = []
+    monkeypatch.setattr(
+        settings_screen.AdminPinRepository,
+        "save_pin",
+        lambda pin: saved_pins.append(pin),
     )
     monkeypatch.setattr(settings_screen.Toast, "show", lambda *_args, **_kwargs: None)
 
@@ -201,3 +214,31 @@ def test_settings_exposes_roster_cards_and_editable_sms_templates(monkeypatch):
             "sms_retry_attempts": 4,
         }
     ]
+
+    current_pin_field = next(
+        control
+        for control in controls
+        if isinstance(control, ft.TextField) and control.label == "Current admin PIN"
+    )
+    new_pin_field = next(
+        control
+        for control in controls
+        if isinstance(control, ft.TextField) and control.label == "New 4-digit PIN"
+    )
+    confirm_pin_field = next(
+        control
+        for control in controls
+        if isinstance(control, ft.TextField) and control.label == "Confirm new PIN"
+    )
+    current_pin_field.value = "0601"
+    new_pin_field.value = "0602"
+    confirm_pin_field.value = "0602"
+    save_admin_pin = next(
+        control
+        for control in controls
+        if isinstance(control, ft.Button)
+        and control.content == "Save New Admin PIN"
+    )
+    asyncio.run(save_admin_pin.on_click(None))
+    assert saved_pins == ["0602"]
+    assert current_pin_field.value == ""

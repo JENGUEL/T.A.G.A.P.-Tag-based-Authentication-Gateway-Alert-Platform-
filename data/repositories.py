@@ -12,6 +12,9 @@ Design:
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
@@ -275,6 +278,78 @@ class CardCategoryRepository:
                 select(SmsTemplate).where(SmsTemplate.card_type == normalized)
             ):
                 db.delete(template)
+
+
+class AdminPinRepository:
+    _SETTING_KEY = "admin_pin_hash"
+    _HASH_SCHEME = "pbkdf2_sha256"
+    _HASH_ITERATIONS = 600_000
+
+    @staticmethod
+    def validate_pin(pin: str) -> None:
+        if (
+            not isinstance(pin, str)
+            or len(pin) != 4
+            or pin == "1234"
+            or any(digit < "0" or digit > "9" for digit in pin)
+        ):
+            raise ValueError("Choose a private 4-digit PIN other than 1234.")
+
+    @classmethod
+    def has_pin(cls) -> bool:
+        with get_db() as db:
+            return db.get(AppSetting, cls._SETTING_KEY) is not None
+
+    @classmethod
+    def save_pin(cls, pin: str) -> None:
+        cls.validate_pin(pin)
+        salt = secrets.token_bytes(16)
+        digest = hashlib.pbkdf2_hmac(
+            "sha256",
+            pin.encode("ascii"),
+            salt,
+            cls._HASH_ITERATIONS,
+        )
+        encoded_hash = (
+            f"{cls._HASH_SCHEME}${cls._HASH_ITERATIONS}${salt.hex()}${digest.hex()}"
+        )
+        with get_db() as db:
+            setting = db.get(AppSetting, cls._SETTING_KEY)
+            if setting is None:
+                db.add(AppSetting(key=cls._SETTING_KEY, value=encoded_hash))
+            else:
+                setting.value = encoded_hash
+
+    @classmethod
+    def verify_pin(cls, pin: str) -> bool:
+        with get_db() as db:
+            setting = db.get(AppSetting, cls._SETTING_KEY)
+            encoded_hash = setting.value if setting is not None else None
+
+        if encoded_hash is None:
+            return False
+        try:
+            scheme, iteration_text, salt_hex, digest_hex = encoded_hash.split("$")
+            iterations = int(iteration_text)
+            salt = bytes.fromhex(salt_hex)
+            expected_digest = bytes.fromhex(digest_hex)
+        except ValueError as exc:
+            raise RuntimeError("The saved administrator PIN record is invalid.") from exc
+        if (
+            scheme != cls._HASH_SCHEME
+            or iterations != cls._HASH_ITERATIONS
+            or len(salt) != 16
+            or len(expected_digest) != 32
+        ):
+            raise RuntimeError("The saved administrator PIN record is invalid.")
+
+        candidate_digest = hashlib.pbkdf2_hmac(
+            "sha256",
+            pin.encode("utf-8"),
+            salt,
+            iterations,
+        )
+        return hmac.compare_digest(candidate_digest, expected_digest)
 
 
 class OperationalSettingsRepository:
