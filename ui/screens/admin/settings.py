@@ -102,6 +102,49 @@ def build_settings(
     queue = queries.get_queue_stats()
     roster_count = len(StudentRepository.get_room_roster(room_id))
 
+    def open_about(_event=None) -> None:
+        page.show_dialog(
+            ft.AlertDialog(
+                modal=True,
+                title=ft.Text("About T.A.G.A.P.", weight=ft.FontWeight.BOLD),
+                content=ft.Container(
+                    width=360,
+                    content=ft.Column(
+                        tight=True,
+                        spacing=10,
+                        controls=[
+                            ft.Text(
+                                "Technology-Assisted Guidance and Alert Platform",
+                                size=12,
+                                weight=ft.FontWeight.W_600,
+                                color=INK,
+                            ),
+                            ft.Divider(height=1, color=BORDER_COLOR),
+                            ft.Text("School", size=10, color=MUTED),
+                            ft.Text(
+                                info.get("school_name")
+                                or "St. Mary's Academy of Palo, Leyte, Inc.",
+                                size=12,
+                                color=INK,
+                            ),
+                            ft.Text("Developer", size=10, color=MUTED),
+                            ft.Text(
+                                "Miguel Mamerto O. Dinglasa",
+                                size=12,
+                                color=INK,
+                            ),
+                        ],
+                    ),
+                ),
+                actions=[
+                    ft.TextButton(
+                        content="Close",
+                        on_click=lambda _: page.pop_dialog(),
+                    )
+                ],
+            )
+        )
+
     roster_summary = ft.Text(
         f"{roster_count} student/contact rows currently saved for this room.",
         size=10,
@@ -616,6 +659,11 @@ def build_settings(
                                 color=MUTED,
                             ),
                         ],
+                    ),
+                    ft.OutlinedButton(
+                        content="About",
+                        icon=ft.Icons.INFO_OUTLINE,
+                        on_click=open_about,
                     ),
                 ],
             ),

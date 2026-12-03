@@ -125,11 +125,6 @@ async def run_boot_sequence(page: ft.Page):
                                 weight=ft.FontWeight.BOLD,
                             ),
                         ),
-                        ft.Text(
-                            "Built with care by Miguel Mamerto O. Dinglasa",
-                            size=9,
-                            color="#AAA1A4",
-                        ),
                     ],
                 ),
             ),

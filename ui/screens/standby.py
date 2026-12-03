@@ -370,8 +370,6 @@ def build_standby_screen(
                         ft.Text("St. Mary's Academy of Palo, Leyte, Inc.",
                                 size=9 if compact else 11, color=MUTED,
                                 weight=ft.FontWeight.W_600),
-                        ft.Text("Developed by Miguel Mamerto O. Dinglasa",
-                                size=8, color="#A5A0A1"),
                     ]),
                 ]),
                 ft.Row(tight=True, spacing=6 if compact else 12, controls=[

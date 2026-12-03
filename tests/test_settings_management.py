@@ -127,6 +127,21 @@ def test_settings_exposes_roster_cards_and_editable_sms_templates(monkeypatch):
         and control.value == "Students & Contacts"
         for control in controls
     )
+    about_button = next(
+        control
+        for control in controls
+        if isinstance(control, ft.OutlinedButton) and control.content == "About"
+    )
+    about_button.on_click(None)
+    assert page.dialog.title.value == "About T.A.G.A.P."
+    about_text = [
+        control.value
+        for control in _walk(page.dialog)
+        if isinstance(control, ft.Text)
+    ]
+    assert "Test School" in about_text
+    assert "Miguel Mamerto O. Dinglasa" in about_text
+
     register_assist = next(
         control
         for control in controls
