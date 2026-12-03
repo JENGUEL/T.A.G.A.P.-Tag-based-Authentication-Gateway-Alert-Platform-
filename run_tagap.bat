@@ -133,7 +133,7 @@ call :ok
 rem ---- [3/5] Optional safe source update ----
 call :begin "[3/5] Source update check"
 if "%SKIP_UPDATE%"=="1" goto :update_skipped
-"%VENV_PYTHON%" -m services.update_manager >>"%LOG%" 2>&1
+"%VENV_PYTHON%" -m services.update_manager
 if errorlevel 1 (
     call :warn "unavailable, using current source"
     goto :after_update
