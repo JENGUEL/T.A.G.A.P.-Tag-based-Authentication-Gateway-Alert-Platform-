@@ -1,4 +1,4 @@
-"""Offer a non-destructive fast-forward update for local TAGAP checkouts."""
+"""Offer a remote update while keeping a recoverable backup of local edits."""
 
 from __future__ import annotations
 
@@ -66,15 +66,18 @@ def check_for_update() -> bool:
         _show(Fore.CYAN, "  +-- Update check complete")
         return False
 
+    has_local_edits = bool(status.stdout.strip())
     _show(Fore.YELLOW, f"  | {behind} update(s) available.")
-    if status.stdout.strip():
-        _show(Fore.YELLOW, "  | Local edits are present; TAGAP will not overwrite them.")
-        _show(Fore.CYAN, "  +-- Update skipped; continuing with the current version")
-        return False
-    if ahead > 0:
-        _show(Fore.YELLOW, "  | Local and remote commits have diverged; fast-forward is unsafe.")
-        _show(Fore.CYAN, "  +-- Update skipped; continuing with the current version")
-        return False
+    if has_local_edits:
+        _show(
+            Fore.YELLOW,
+            "  | Local edits will be backed up to Git stash, then this checkout will match the remote.",
+        )
+    elif ahead > 0:
+        _show(
+            Fore.YELLOW,
+            "  | Local commits will be removed from this checkout to match the remote.",
+        )
     if not sys.stdin.isatty():
         _show(Fore.YELLOW, "  | No interactive terminal; update is available for a later run.")
         _show(Fore.CYAN, "  +-- Update check complete")
@@ -88,10 +91,33 @@ def check_for_update() -> bool:
         _show(Fore.CYAN, "  +-- Update deferred; continuing with the current version")
         return False
 
-    pull = _git("pull", "--ff-only")
-    if pull.returncode != 0:
-        _show(Fore.RED, "  | Git could not fast-forward this checkout; no forced overwrite was attempted.")
-        _show(Fore.CYAN, "  +-- Update skipped; continuing with the current version")
+    if has_local_edits:
+        stash = _git(
+            "stash",
+            "push",
+            "--include-untracked",
+            "-m",
+            "TAGAP backup before source update",
+        )
+        if stash.returncode != 0:
+            _show(Fore.RED, "  | Could not back up local edits; update cancelled.")
+            if stash.stderr.strip():
+                _show(Fore.RED, f"  | Git: {stash.stderr.strip()}")
+            _show(Fore.CYAN, "  +-- Update skipped; local files were not reset")
+            return False
+        _show(Fore.CYAN, "  | Local edits are saved in Git stash and will not be reapplied.")
+
+    if has_local_edits or ahead > 0:
+        update = _git("reset", "--hard", upstream.stdout.strip())
+    else:
+        update = _git("pull", "--ff-only")
+    if update.returncode != 0:
+        _show(Fore.RED, "  | Git could not complete the update.")
+        if update.stderr.strip():
+            _show(Fore.RED, f"  | Git: {update.stderr.strip()}")
+        if has_local_edits:
+            _show(Fore.YELLOW, "  | Your local-edit backup remains in Git stash.")
+        _show(Fore.CYAN, "  +-- Update incomplete; review the Git error above")
         return False
 
     _show(Fore.GREEN, "  | Source update installed.")
