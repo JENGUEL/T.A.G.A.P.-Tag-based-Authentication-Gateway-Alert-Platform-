@@ -18,13 +18,18 @@ from services.secure_config import (
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 
 
+def prepare_secure_settings() -> tuple[str, bool]:
+    secure_values = load_or_setup_config()
+    device_uid, generated = ensure_device_identity(secure_values=secure_values)
+    save_local_config(secure_values)
+    apply_config_to_environment(secure_values)
+    return device_uid, generated
+
+
 def main() -> int:
     just_fix_windows_console()
     try:
-        secure_values = load_or_setup_config()
-        device_uid, generated = ensure_device_identity(secure_values=secure_values)
-        save_local_config(secure_values)
-        apply_config_to_environment(secure_values)
+        device_uid, generated = prepare_secure_settings()
     except (OSError, RuntimeError, ValueError) as exc:
         print(f"{Fore.RED}Startup configuration failed: {exc}{Style.RESET_ALL}", file=sys.stderr)
         return 1

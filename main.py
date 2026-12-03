@@ -53,18 +53,29 @@ async def run_boot_sequence(page: ft.Page):
     status_text = ft.Text("Initializing secure gateway...", size=11, color=MUTED,
                           weight=ft.FontWeight.W_600)
 
+    logo_tile = ft.Container(
+        width=82,
+        height=82,
+        alignment=ft.Alignment.CENTER,
+        bgcolor=COLOR_END,
+        border_radius=24,
+        shadow=ft.BoxShadow(blur_radius=30, spread_radius=2, color="#55AE3044"),
+        scale=0.94,
+        animate_scale=ft.Animation(duration=650, curve=ft.AnimationCurve.EASE_IN_OUT),
+        content=ft.Text(
+            "T",
+            size=54,
+            weight=ft.FontWeight.BOLD,
+            color=ft.Colors.WHITE,
+        ),
+    )
     shield_glow = ft.Container(
         width=118, height=118, bgcolor="#F1DCE1",
         border_radius=59, border=ft.Border.all(1, "#E8C8CF"),
         alignment=ft.Alignment.CENTER,
         animate_scale=ft.Animation(duration=900, curve=ft.AnimationCurve.EASE_IN_OUT),
         scale=0.94,
-        content=ft.Container(
-            width=82, height=82, alignment=ft.Alignment.CENTER,
-            bgcolor=COLOR_END, border_radius=24,
-            shadow=ft.BoxShadow(blur_radius=30, spread_radius=2, color="#55AE3044"),
-            content=ft.Icon(ft.Icons.VERIFIED_USER, size=48, color=ft.Colors.WHITE),
-        ),
+        content=logo_tile,
     )
 
     # Build Splash UI
@@ -114,6 +125,11 @@ async def run_boot_sequence(page: ft.Page):
                                 weight=ft.FontWeight.BOLD,
                             ),
                         ),
+                        ft.Text(
+                            "Built with care by Miguel Mamerto O. Dinglasa",
+                            size=9,
+                            color="#AAA1A4",
+                        ),
                     ],
                 ),
             ),
@@ -124,14 +140,18 @@ async def run_boot_sequence(page: ft.Page):
     async def pulse_shield():
         while True:
             shield_glow.scale = 1.08
+            logo_tile.scale = 1.08
             try:
                 shield_glow.update()
+                logo_tile.update()
             except RuntimeError:
                 return
             await asyncio.sleep(0.9)
             shield_glow.scale = 0.94
+            logo_tile.scale = 0.94
             try:
                 shield_glow.update()
+                logo_tile.update()
             except RuntimeError:
                 return
             await asyncio.sleep(0.9)
